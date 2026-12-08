@@ -26,6 +26,7 @@ This repository provides the automated Kleaf/Bazel build workflow and prebuilt c
 * **Built-in KernelSU-Next (`v3.4.2`):** Kernel-based stealth root active out of the box without patching `init_boot`. Full support for Metamodules (`Hybrid Mount` / `OverlayFS`) and `Zygisk Next`.
 * **KMI-Safe System V IPC (`CONFIG_SYSVIPC=y`):** Relocated safely to the tail of `struct task_struct` to preserve zero-byte offset compatibility with MediaTek's proprietary `scheduler.ko`, `task_turbo.ko`, and `eas_ext.ko` while enabling PostgreSQL & Metasploit inside Kali chroot.
 * **USB Arsenal & BadUSB HID:** Native support for `CONFIG_USB_CONFIGFS_F_HID=y`, `RNDIS`, `ECM`, `NCM`, `Mass Storage`, `HIDRAW`, and `USB_HIDDEV` for NetHunter USB Gadget & HID keyboard/mouse attacks.
+  * **Known Note / Workaround:** Although the kernel HID driver is active (`configured`), Samsung's native `usbd` daemon on One UI 7 automatically overrides ConfigFS and exposes the HID node at `/dev/hidg2` (instead of `/dev/hidg0`/`/dev/hidg1` expected by the NetHunter app). To use BadUSB HID, stop the daemon (`su -c "stop usbd"`) and symlink the node (`su -c "ln -sf /dev/hidg2 /dev/hidg0"`).
 * **External Wi-Fi Monitor Mode & Packet Injection (`.ko` Modules):**
   * **MediaTek / Ralink:** `mt7601u`, `rt2500usb`, `rt73usb`, `rt2800usb` (RT33xx/RT35xx/RT3573/RT53xx/RT55xx).
   * **Atheros:** `ath9k_htc`, `carl9170`.
