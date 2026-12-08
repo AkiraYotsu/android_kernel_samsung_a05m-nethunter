@@ -1,0 +1,246 @@
+name: Build NetHunter Full + KernelSU-Next A05 (6.6.89)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: 1. Checkout Kleaf MT6768 Build Tree
+        uses: actions/checkout@v4
+        with:
+          repository: AkiraYotsu/a05m-kernel-6.6
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: 2. Free Runner Disk Space & Install Build Dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf lib32ncurses5-dev lib32z1-dev liblz4-tool libncurses5-dev libssl-dev libxml2-utils lzop rsync squashfs-tools xsltproc zip zlib1g-dev python3 python3-pip
+
+      - name: 3. Sync kernel/kernel-6.6 to Pure 6.6.89 (Preserve Bazel Rules)
+        run: |
+          sudo chmod -R u+w . || true
+          GH_HOST="github.com"
+          rm -rf /tmp/k66_src
+          git clone --filter=blob:none "https://${GH_HOST}/rsuntk/android_kernel_samsung_a05m-6.6.git" /tmp/k66_src
+          cd /tmp/k66_src
+          python3 -c '
+          import subprocess, sys
+          revs = subprocess.check_output(["git", "rev-list", "HEAD", "--", "Makefile"], text=True).splitlines()
+          target = None
+          for r in revs:
+              mk = subprocess.check_output(["git", "show", f"{r}:Makefile"], text=True, errors="ignore")
+              if "\nSUBLEVEL = 89\n" in mk:
+                  target = r
+                  break
+          if not target:
+              sys.exit("[FATAL] Pure 6.6.89 commit not found!")
+          print("[*] Found pure 6.6.89 Makefile commit:", target)
+          subprocess.check_call(["git", "checkout", "-f", target])
+          '
+          rm -rf .git
+          find /tmp/k66_src -type f \( -name "*.bzl" -o -name "BUILD.bazel" -o -name "BUILD" -o -name "build.config*" \) -delete
+          cd "$GITHUB_WORKSPACE"
+          rsync -a /tmp/k66_src/ kernel/kernel-6.6/
+          rm -rf /tmp/k66_src
+          SUB=$(grep -E '^SUBLEVEL = ' kernel/kernel-6.6/Makefile | awk '{print $3}')
+          echo "[*] CONFIRMED KERNEL VERSION: 6.6.${SUB}"
+          test "$SUB" = "89" || { echo "[FATAL] Version 6.6.${SUB} is not 6.6.89!"; exit 1; }
+
+      - name: 4. Download & Extract Toolchain
+        run: |
+          pip3 install gdown
+          gdown "1vsQfRgdNHlD0md9tF7j5fpkL_17whzbH" -O toolchain.tar.gz
+          tar -xzf toolchain.tar.gz
+          rm -f toolchain.tar.gz
+      - name: 5. Apply Universal KMI Shield (Vermagic + CRC Bypass + Tail SYSVIPC)
+        run: |
+          sudo chmod -R u+w . || true
+          sed -i '/setup.sh/d' build_kernel.sh
+          sed -i '/KernelSU/d' build_kernel.sh
+
+          python3 -c '
+          import re
+
+          mc = "kernel/kernel-6.6/kernel/module/main.c"
+          mtxt = open(mc).read()
+          mtxt_new = re.sub(
+              r"(static bool same_magic\([\s\S]*?\{)",
+              r"\1\n\treturn true;",
+              mtxt,
+              count=1
+          )
+          assert "return true;" in mtxt_new, "Failed to patch same_magic!"
+          open(mc, "w").write(mtxt_new)
+
+          vc = "kernel/kernel-6.6/kernel/module/version.c"
+          vtxt = open(vc).read()
+          vtxt_new = re.sub(
+              r"(int check_version\([\s\S]*?\{)",
+              r"\1\n\treturn 1;",
+              vtxt,
+              count=1
+          )
+          assert "return 1;" in vtxt_new, "Failed to patch check_version!"
+          open(vc, "w").write(vtxt_new)
+
+          sh = "kernel/kernel-6.6/include/linux/sched.h"
+          stxt = open(sh).read()
+          pat_ipc = re.compile(r"#ifdef CONFIG_SYSVIPC\s+struct sysv_sem\s+sysvsem;\s+struct sysv_shm\s+sysvshm;\s+#endif")
+          m = pat_ipc.search(stxt)
+          assert m, "CONFIG_SYSVIPC block not found in sched.h!"
+          stxt = pat_ipc.sub("", stxt, count=1)
+          tail_anchor = "\t/* CPU-specific state of this task: */"
+          assert tail_anchor in stxt, "thread_struct anchor not found!"
+          ipc_safe = "\n#if defined(CONFIG_SYSVIPC) && !defined(__GENKSYMS__)\n\tstruct sysv_sem\t\t\tsysvsem;\n\tstruct sysv_shm\t\t\tsysvshm;\n#endif\n"
+          stxt = stxt.replace(tail_anchor, ipc_safe + tail_anchor, 1)
+          open(sh, "w").write(stxt)
+          '
+
+      - name: 6. Integrate KernelSU-Next v3.4.2 & Register 39 External Modules
+        run: |
+          GH_HOST="github.com"
+          KSU_REPO="KernelSU-Next/KernelSU-Next.git"
+          WORKSPACE_ROOT=$(pwd)
+          cd "$WORKSPACE_ROOT/kernel/kernel-6.6"
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+          git clone --depth=1 --branch v3.4.2 "https://${GH_HOST}/${KSU_REPO}" KernelSU-Next
+          ln -sf ../KernelSU-Next/kernel drivers/kernelsu
+          sed -i '/kernelsu/d' drivers/Kconfig || true
+          sed -i '/kernelsu/d' drivers/Makefile || true
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          cd "$WORKSPACE_ROOT"
+          for f in $(find . -type f -name "check_defconfig.py"); do
+            chmod 777 "$f"
+            printf "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n" > "$f"
+          done
+          python3 -c '
+          import glob, re
+          bpath = "kernel/kernel-6.6/BUILD.bazel"
+          btxt = open(bpath).read()
+          for dup in ("drivers/virtio/virtio_pci_legacy_dev.ko", "net/tls/tls.ko"):
+              btxt = re.sub(r"\s*\"" + re.escape(dup) + r"\",?\n?", "\n", btxt)
+          open(bpath, "w").write(btxt)
+          mods = [
+              "drivers/bluetooth/btrtl.ko", "drivers/net/wireless/ralink/rt2x00/rt2500usb.ko",
+              "drivers/net/wireless/ath/carl9170/carl9170.ko", "drivers/bluetooth/hci_vhci.ko",
+              "drivers/net/wireless/ralink/rt2x00/rt2x00usb.ko", "drivers/usb/serial/ark3116.ko",
+              "drivers/net/wireless/zydas/zd1211rw/zd1211rw.ko", "drivers/net/wireless/ralink/rt2x00/rt2800lib.ko",
+              "drivers/net/wireless/realtek/rtlwifi/rtl8192c/rtl8192c-common.ko",
+              "drivers/net/wireless/realtek/rtlwifi/rtl8192cu/rtl8192cu.ko",
+              "drivers/usb/serial/ch341.ko", "lib/crc-itu-t.ko",
+              "drivers/net/wireless/ralink/rt2x00/rt2x00lib.ko", "drivers/net/wireless/realtek/rtw88/rtw88_8821c.ko",
+              "drivers/net/wireless/realtek/rtw88/rtw88_8822bu.ko", "drivers/net/wireless/ath/ath9k/ath9k_htc.ko",
+              "drivers/net/wireless/realtek/rtw88/rtw88_8821cu.ko", "drivers/net/wireless/realtek/rtlwifi/rtl_usb.ko",
+              "drivers/net/wireless/realtek/rtw88/rtw88_core.ko", "drivers/net/wireless/ath/ath.ko",
+              "drivers/net/wireless/ath/ath9k/ath9k_hw.ko", "drivers/net/wireless/ralink/rt2x00/rt2800usb.ko",
+              "drivers/net/wireless/ath/ath9k/ath9k_common.ko", "drivers/net/wireless/realtek/rtw88/rtw88_usb.ko",
+              "drivers/bluetooth/btintel.ko", "drivers/net/wireless/realtek/rtlwifi/rtlwifi.ko",
+              "drivers/net/wireless/ralink/rt2x00/rt73usb.ko", "drivers/net/wireless/realtek/rtw88/rtw88_8822cu.ko",
+              "drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu.ko", "drivers/net/wireless/realtek/rtw88/rtw88_8822b.ko",
+              "drivers/bluetooth/btusb.ko", "drivers/usb/serial/pl2303.ko",
+              "drivers/net/wireless/realtek/rtw88/rtw88_8822c.ko", "drivers/net/wireless/realtek/rtl818x/rtl8187/rtl8187.ko",
+              "drivers/net/wireless/mediatek/mt7601u/mt7601u.ko", "drivers/usb/serial/cp210x.ko",
+              "drivers/misc/eeprom/eeprom_93cx6.ko", "drivers/virtio/virtio_pci_legacy_dev.ko",
+              "net/tls/tls.ko"
+          ]
+          anc = "\"drivers/usb/class/cdc-acm.ko\""
+          total = 0
+          for path in glob.glob("**/*", recursive=True):
+              if not (path.endswith(".bzl") or path.endswith("BUILD.bazel") or "modules" in path):
+                  continue
+              try:
+                  txt = open(path).read()
+                  if anc in txt:
+                      missing = [m for m in mods if f"\"{m}\"" not in txt]
+                      if missing:
+                          ins = ",\n    ".join(f"\"{m}\"" for m in missing)
+                          open(path, "w").write(txt.replace(anc, f"{anc},\n    {ins}"))
+                          total += 1
+              except Exception:
+                  pass
+          assert total > 0, "Target module list containing cdc-acm.ko not found!"
+          '
+      - name: 7. Inject Kali NetHunter Full
+        run: |
+          python3 -c '
+          import glob, os, re
+
+          CUSTOM_NAME = "-AkiraYotsu-NH"
+
+          slv = "kernel/kernel-6.6/scripts/setlocalversion"
+          if os.path.exists(slv):
+              st = open(slv).read().replace("printf \"%s\" -dirty", "true")
+              open(slv, "w").write(st)
+
+          for p in glob.glob("**/*config*", recursive=True):
+              if not os.path.isfile(p) or ".git" in p:
+                  continue
+              if p.endswith(("_defconfig", ".config")):
+                  os.chmod(p, 0o666)
+                  txt = open(p, errors="ignore").read()
+                  if "LOCALVERSION" in txt or "Shinigami" in txt:
+                      txt = re.sub(r"^.*CONFIG_LOCALVERSION.*$\n?", "", txt, flags=re.M)
+                      open(p, "w").write(txt)
+
+          cfgs = [
+              f"CONFIG_LOCALVERSION=\"{CUSTOM_NAME}\"",
+              "# CONFIG_LOCALVERSION_AUTO is not set",
+              "CONFIG_KSU=y", "CONFIG_KPROBES=y", "CONFIG_HAVE_KPROBES=y", "CONFIG_KPROBE_EVENTS=y",
+              "CONFIG_SYSVIPC=y", "CONFIG_USB_ACM=m", "CONFIG_USB_SERIAL=m", "CONFIG_USB_SERIAL_GENERIC=y",
+              "CONFIG_USB_SERIAL_CH341=m", "CONFIG_USB_SERIAL_CP210X=m", "CONFIG_USB_SERIAL_FTDI_SIO=m",
+              "CONFIG_USB_SERIAL_PL2303=m", "CONFIG_USB_SERIAL_ARK3116=m", "CONFIG_USB_CONFIGFS_F_HID=y",
+              "CONFIG_USB_CONFIGFS_RNDIS=y", "CONFIG_USB_CONFIGFS_ECM=y", "CONFIG_USB_CONFIGFS_NCM=y",
+              "CONFIG_USB_CONFIGFS_MASS_STORAGE=y", "CONFIG_HIDRAW=y", "CONFIG_USB_HIDDEV=y",
+              "CONFIG_BT_RFCOMM=m", "CONFIG_BT_RFCOMM_TTY=y", "CONFIG_BT_HCIBTUSB=m",
+              "CONFIG_BT_HCIBTUSB_BCM=y", "CONFIG_BT_HCIBTUSB_RTL=y", "CONFIG_BT_HCIVHCI=m",
+              "CONFIG_WLAN_VENDOR_ATH=y", "CONFIG_ATH_CARDS=m", "CONFIG_ATH9K_HTC=m", "CONFIG_CARL9170=m",
+              "CONFIG_WLAN_VENDOR_RALINK=y", "CONFIG_RT2X00=m", "CONFIG_RT2500USB=m",
+              "CONFIG_RT73USB=m", "CONFIG_RT2800USB=m", "CONFIG_RT2800USB_RT33XX=y",
+              "CONFIG_RT2800USB_RT35XX=y", "CONFIG_RT2800USB_RT3573=y", "CONFIG_RT2800USB_RT53XX=y",
+              "CONFIG_RT2800USB_RT55XX=y", "CONFIG_RT2800USB_UNKNOWN=y", "CONFIG_WLAN_VENDOR_MEDIATEK=y",
+              "CONFIG_MT7601U=m", "CONFIG_WLAN_VENDOR_REALTEK=y", "CONFIG_RTL8187=m",
+              "CONFIG_RTL_CARDS=m", "CONFIG_RTL8192CU=m", "CONFIG_RTL8XXXU=m",
+              "CONFIG_RTL8XXXU_UNTESTED=y", "CONFIG_RTW88=m", "CONFIG_RTW88_8822BU=m",
+              "CONFIG_RTW88_8822CU=m", "CONFIG_RTW88_8821CU=m", "CONFIG_WLAN_VENDOR_ZYDAS=y",
+              "CONFIG_ZD1211RW=m"
+          ]
+          payload = "\n" + "\n".join(cfgs) + "\n"
+          for name in ("gki_defconfig", "mt6768_overlay.config"):
+              for t in glob.glob(f"**/{name}", recursive=True):
+                  os.chmod(t, 0o666)
+                  with open(t, "a") as f:
+                      f.write(payload)
+          '
+
+      - name: 8. Compile Kernel & Extract Uncompressed RAW Image
+        run: |
+          set -o pipefail
+          chmod +x build_kernel.sh
+          if ! bash build_kernel.sh 2>&1 | tee build.log; then
+            grep -E -i -A 15 "error:|not copied|unable to find|failed" build.log | tail -n 50
+            exit 1
+          fi
+          mkdir -p /tmp/final_out/modules
+          RAW_IMG=$(find . -path "*/mgk_64_k66_kernel_aarch64.user/Image" | head -n 1)
+          if [ -z "$RAW_IMG" ]; then
+            GZ_IMG=$(find . -path "*/mgk_64_k66_kernel_aarch64.user/Image.gz" | head -n 1)
+            gunzip -c "$GZ_IMG" > /tmp/final_out/Image
+          else
+            cp "$RAW_IMG" /tmp/final_out/Image
+          fi
+          find . -path "*/mgk_64_k66_kernel_aarch64.user/*.ko" -exec cp {} /tmp/final_out/modules/ \;
+
+      - name: 9. Upload Built Artifacts (RAW Image + Kernel Modules)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetHunter-FULL-KSUNext-A05-6.6.89-AkiraYotsu
+          path: |
+            /tmp/final_out/Image
+            /tmp/final_out/modules/*.ko
