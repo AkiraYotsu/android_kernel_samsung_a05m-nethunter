@@ -3,6 +3,8 @@
 
 This repository provides the automated Kleaf/Bazel build workflow and prebuilt custom kernel releases specifically engineered for the **Samsung Galaxy A05 (`SM-A055F`, `SM-A055F/DS`, `SM-A055M` — codename `a05m`)** powered by MediaTek Helio G85 (`mt6768`) running **Bootloader Binary 17 (`B17` / `Kb17`)**.
 
+[![XDA Thread](https://img.shields.io/badge/XDA_Forums-Official_Thread-orange?style=flat-square&logo=xdadevelopers)](https://xdaforums.com/t/kernel-a055f-m-oneui-7-b17-akirayotsu-nh-v1-0-linux-6-6-89-kernelsu-next-kali-nethunter-full.4811985/)
+
 > **Region Compatibility:** **Region-Free / Global!** Tested on `XID`, and fully compatible with **all CSC regions worldwide** (`INS`, `XXV`, `THL`, `EUX`, `SER`, `EGY`, `ZTO`, etc.) as long as the device is on **Android 15 (One UI 7.0) Binary 17 (`B17`)**.
 
 ---
